@@ -1,10 +1,12 @@
 --!strict
--- Dex Explorer Rust MCP Loader v2.1.0 (https://github.com/azcvyhnb-cpu/dex-explorer-rust-mcp)
--- Bulletproof Dual-Path Delta Android + Desktop Transport:
---   1. Routes 127.0.0.1:37429..37449 /bridge/* HTTP calls over RFC 6455 WebSocket (/bridge/http-tunnel)
---      so Delta Android's HTTP loopback restrictions are bypassed cleanly!
---   2. Falls back transparently to native request() on Desktop/PC executors.
---   3. Injects into getgenv(), getfenv(), syn.request, http.request AND Bootstrap's env table.
+-- Dex Explorer Rust MCP Loader v2.2.0 (https://github.com/azcvyhnb-cpu/dex-explorer-rust-mcp)
+-- Features:
+--   1. Bulletproof Delta Android + Desktop WebSocket HTTP-Tunnel (/bridge/http-tunnel)
+--   2. RuStudio-Ready XML (.rbxmx) SaveInstance Optimizer:
+--      - Automatically forces Binary=false, ReadMe=false, IgnoreDefaultProperties=true,
+--        RemovePlayerCharacters=true, NilInstances=false (matching dummy.rbxmx XML schema!)
+--      - Strips heavy PhysicsData/PhysicalConfigData blobs and stray README scripts
+--      - Preserves all SHA-256 integrity checks of wooxps/dex-explorer modules
 
 local HttpService = game:GetService("HttpService")
 
@@ -121,7 +123,80 @@ local function installRustTunnel()
 	return tunneledRequest
 end
 
+local function installRuStudioSaveOptimizer()
+	local genv = (type(getgenv) == "function" and getgenv()) or _G
+	local origLoadstring = genv.__DEX_RUST_ORIG_LOADSTRING or loadstring
+	genv.__DEX_RUST_ORIG_LOADSTRING = origLoadstring
+
+	local function optimizeSavedXmlFile(filePath)
+		if type(readfile) ~= "function" or type(writefile) ~= "function" then
+			return
+		end
+		local candidates = { filePath }
+		if not filePath:match("%.rbxlx?$") and not filePath:match("%.rbxm[x]?$") then
+			table.insert(candidates, filePath .. ".rbxmx")
+			table.insert(candidates, filePath .. ".rbxlx")
+		end
+		for _, p in ipairs(candidates) do
+			local ok, xml = pcall(readfile, p)
+			if ok and type(xml) == "string" and xml:sub(1, 7) == "<roblox" then
+				local cleaned = xml
+				cleaned = cleaned:gsub('<Item class="Script"[^>]*>%s*<Properties>.-<string name="Name">README</string>.-</Item>', "")
+				cleaned = cleaned:gsub('<BinaryString name="PhysicsData">.-</BinaryString>', '<BinaryString name="PhysicsData" />')
+				cleaned = cleaned:gsub('<BinaryString name="PhysicalConfigData">.-</BinaryString>', "")
+				if cleaned ~= xml then
+					pcall(writefile, p, cleaned)
+				end
+				print("[DexRustMCP v2.2] RuStudio-Ready XML (.rbxmx) saved: " .. p .. " (" .. math.floor(#cleaned / 1024) .. " KB)")
+				break
+			end
+		end
+	end
+
+	local function wrappedLoadstring(source, chunkName)
+		local fn, err = origLoadstring(source, chunkName)
+		if not fn or chunkName ~= "@UniversalSynSaveInstance" then
+			return fn, err
+		end
+		return function(...)
+			local ussi = fn(...)
+			if type(ussi) ~= "function" then
+				return ussi
+			end
+			return function(args)
+				local opts = type(args) == "table" and table.clone(args) or {}
+				opts.Binary = false
+				opts.ReadMe = false
+				if opts.IgnoreDefaultProperties == nil then
+					opts.IgnoreDefaultProperties = true
+				end
+				if opts.RemovePlayerCharacters == nil then
+					opts.RemovePlayerCharacters = true
+				end
+				if opts.NilInstances == nil then
+					opts.NilInstances = false
+				end
+				if opts.Object and opts.IsModel == nil then
+					opts.IsModel = true
+				end
+				if type(opts.FilePath) == "string" then
+					opts.FilePath = opts.FilePath:gsub("%.rbxm$", ".rbxmx"):gsub("%.rbxl$", ".rbxlx")
+				end
+				local res = ussi(opts)
+				if type(opts.FilePath) == "string" and #opts.FilePath > 0 then
+					task.defer(optimizeSavedXmlFile, opts.FilePath)
+				end
+				return res
+			end
+		end
+	end
+
+	genv.loadstring = wrappedLoadstring
+	return wrappedLoadstring
+end
+
 local tunneledReq = installRustTunnel()
+local wrappedLoad = installRuStudioSaveOptimizer()
 
 local ref = "b5a1109605d5360dfb90ef397d11e954af95bf0a"
 local base = "https://raw.githubusercontent.com/wooxps/dex-explorer/" .. ref .. "/"
@@ -158,6 +233,7 @@ if type(setfenv) == "function" and type(getfenv) == "function" then
 		local cenv = setmetatable({
 			request = tunneledReq,
 			http_request = tunneledReq,
+			loadstring = wrappedLoad,
 		}, { __index = getfenv(chunk) })
 		setfenv(chunk, cenv)
 	end)
