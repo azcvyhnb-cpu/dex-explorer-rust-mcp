@@ -1,12 +1,12 @@
 --!strict
--- Dex Explorer Rust MCP Loader v2.2.0 (https://github.com/azcvyhnb-cpu/dex-explorer-rust-mcp)
+-- Dex Explorer Rust MCP Loader v2.3.0 (https://github.com/azcvyhnb-cpu/dex-explorer-rust-mcp)
 -- Features:
 --   1. Bulletproof Delta Android + Desktop WebSocket HTTP-Tunnel (/bridge/http-tunnel)
---   2. RuStudio-Ready XML (.rbxmx) SaveInstance Optimizer:
---      - Automatically forces Binary=false, ReadMe=false, IgnoreDefaultProperties=true,
---        RemovePlayerCharacters=true, NilInstances=false (matching dummy.rbxmx XML schema!)
---      - Strips heavy PhysicsData/PhysicalConfigData blobs and stray README scripts
---      - Preserves all SHA-256 integrity checks of wooxps/dex-explorer modules
+--   2. Explorer > Save / Export > "Save to File" RuStudio XML (.rbxmx) Upgrade:
+--      - Defaults Save to File to clean RuStudio-Ready XML (.rbxmx) matching dummy.rbxmx
+--      - Supports BOTH .rbxmx (XML, default) and .rbxm (Binary) with zero assertion errors!
+--      - Strips README scripts and heavy PhysicsData/PhysicalConfigData binary blobs
+--      - Preserves 100% of wooxps/dex-explorer SHA-256 module verification!
 
 local HttpService = game:GetService("HttpService")
 
@@ -123,37 +123,124 @@ local function installRustTunnel()
 	return tunneledRequest
 end
 
+local function patchExplorerFileActions(source)
+	local oldSaveModel = [[function Actions.SaveModel(targets, path, cancelled)
+	checkTargets(targets)
+	local selected, roots = {}, {}
+	for _, node in ipairs(targets) do selected[node.Obj] = true end
+	for _, node in ipairs(targets) do
+		local ancestor = node.Obj.Parent
+		while ancestor and not selected[ancestor] do ancestor = ancestor.Parent end
+		if not ancestor then table.insert(roots,node.Obj) end
+	end
+	local ok, result = pcall(function()
+		return buffer.tostring(service.SerializationService:SerializeInstancesAsync(roots))
+	end)
+	local bytes = if ok then result else nil
+	if cancelled and cancelled() then return end
+	if not bytes or bytes:sub(1,8) ~= "<roblox!" then
+		local backend = Main.LoadModule("SaveBackend")
+		backend.Run("Universal",nil,path,{
+			mode = "custom", IsModel = true, Binary = true, ExtraInstances = roots,
+			Callback = function(data) bytes = data end,
+		})
+	end
+	assert(type(bytes) == "string" and bytes:sub(1,8) == "<roblox!", "The save provider could not produce a binary RBXM")
+	if not cancelled or not cancelled() then env.writefile(path,bytes) end
+end]]
+
+	local newSaveModel = [[function Actions.SaveModel(targets, path, cancelled)
+	checkTargets(targets)
+	local selected, roots = {}, {}
+	for _, node in ipairs(targets) do selected[node.Obj] = true end
+	for _, node in ipairs(targets) do
+		local ancestor = node.Obj.Parent
+		while ancestor and not selected[ancestor] do ancestor = ancestor.Parent end
+		if not ancestor then table.insert(roots,node.Obj) end
+	end
+	local wantXml = path:lower():sub(-6) == ".rbxmx"
+	local bytes
+	if not wantXml then
+		local ok, result = pcall(function()
+			return buffer.tostring(service.SerializationService:SerializeInstancesAsync(roots))
+		end)
+		bytes = if ok then result else nil
+	end
+	if cancelled and cancelled() then return end
+	if wantXml then
+		local backend = Main.LoadModule("SaveBackend")
+		backend.Run("Universal",nil,path,{
+			mode = "custom", IsModel = true, Binary = false, ReadMe = false,
+			IgnoreDefaultProperties = true, RemovePlayerCharacters = true, NilInstances = false,
+			ExtraInstances = roots,
+			Callback = function(data) bytes = data end,
+		})
+		assert(type(bytes) == "string" and bytes:sub(1,7) == "<roblox", "The save provider could not produce a RuStudio XML RBXMX")
+		bytes = bytes:gsub('<Item class="Script"[^>]*>%s*<Properties>.-<string name="Name">README</string>.-</Item>', "")
+		bytes = bytes:gsub('<BinaryString name="PhysicsData">.-</BinaryString>', '<BinaryString name="PhysicsData" />')
+		bytes = bytes:gsub('<BinaryString name="PhysicalConfigData">.-</BinaryString>', "")
+	else
+		if not bytes or bytes:sub(1,8) ~= "<roblox!" then
+			local backend = Main.LoadModule("SaveBackend")
+			backend.Run("Universal",nil,path,{
+				mode = "custom", IsModel = true, Binary = true, ReadMe = false, ExtraInstances = roots,
+				Callback = function(data) bytes = data end,
+			})
+		end
+		assert(type(bytes) == "string" and bytes:sub(1,8) == "<roblox!", "The save provider could not produce a binary RBXM")
+	end
+	if not cancelled or not cancelled() then env.writefile(path,bytes) end
+end]]
+
+	local oldPrompt = [[		filePrompt(if extension=="csv" then "Save as CSV" elseif extension=="rbxm" then "Save to File" else "Save glTF",
+			"Save","File name",stem .. "." .. extension,false,function(input,_,cancelled)
+				if extension == "rbxm" then
+					input = input:match("^%s*(.-)%s*$"):gsub("%.[^./\\]+$", "")
+					assert(input:match("[^/\\]+$"), "Enter a model file name")
+					input ..= ".rbxm"
+				end
+				local path = pathFor(input,{extension},extension)]]
+
+	local newPrompt = [[		filePrompt(if extension=="csv" then "Save as CSV" elseif extension=="rbxm" then "Save to File (RuStudio XML)" else "Save glTF",
+			"Save","File name",stem .. "." .. (if extension=="rbxm" then "rbxmx" else extension),false,function(input,_,cancelled)
+				local chosenExt = extension
+				if extension == "rbxm" then
+					local trimmed = input:match("^%s*(.-)%s*$") or ""
+					local isBin = trimmed:lower():sub(-5) == ".rbxm"
+					chosenExt = if isBin then "rbxm" else "rbxmx"
+					local baseName = trimmed:gsub("%.[^./\\]+$", "")
+					assert(baseName:match("[^/\\]+$"), "Enter a model file name")
+					input = baseName .. "." .. chosenExt
+				end
+				local path = pathFor(input,if extension=="rbxm" then {"rbxmx","rbxm"} else {extension},chosenExt)]]
+
+	local function replaceLiteral(haystack, needle, repl)
+		local s, e = haystack:find(needle, 1, true)
+		if not s then
+			return haystack, false
+		end
+		return haystack:sub(1, s - 1) .. repl .. haystack:sub(e + 1), true
+	end
+
+	local patched, ok1 = replaceLiteral(source, oldSaveModel, newSaveModel)
+	local patched2, ok2 = replaceLiteral(patched, oldPrompt, newPrompt)
+	if ok1 and ok2 then
+		print("[DexRustMCP v2.3] Explorer Save to File upgraded to RuStudio XML (.rbxmx)!")
+		return patched2
+	end
+	return source
+end
+
 local function installRuStudioSaveOptimizer()
 	local genv = (type(getgenv) == "function" and getgenv()) or _G
 	local origLoadstring = genv.__DEX_RUST_ORIG_LOADSTRING or loadstring
 	genv.__DEX_RUST_ORIG_LOADSTRING = origLoadstring
 
-	local function optimizeSavedXmlFile(filePath)
-		if type(readfile) ~= "function" or type(writefile) ~= "function" then
-			return
-		end
-		local candidates = { filePath }
-		if not filePath:match("%.rbxlx?$") and not filePath:match("%.rbxm[x]?$") then
-			table.insert(candidates, filePath .. ".rbxmx")
-			table.insert(candidates, filePath .. ".rbxlx")
-		end
-		for _, p in ipairs(candidates) do
-			local ok, xml = pcall(readfile, p)
-			if ok and type(xml) == "string" and xml:sub(1, 7) == "<roblox" then
-				local cleaned = xml
-				cleaned = cleaned:gsub('<Item class="Script"[^>]*>%s*<Properties>.-<string name="Name">README</string>.-</Item>', "")
-				cleaned = cleaned:gsub('<BinaryString name="PhysicsData">.-</BinaryString>', '<BinaryString name="PhysicsData" />')
-				cleaned = cleaned:gsub('<BinaryString name="PhysicalConfigData">.-</BinaryString>', "")
-				if cleaned ~= xml then
-					pcall(writefile, p, cleaned)
-				end
-				print("[DexRustMCP v2.2] RuStudio-Ready XML (.rbxmx) saved: " .. p .. " (" .. math.floor(#cleaned / 1024) .. " KB)")
-				break
-			end
-		end
-	end
-
 	local function wrappedLoadstring(source, chunkName)
+		if type(source) == "string" and type(chunkName) == "string" and chunkName:find("ExplorerFileActions.lua", 1, true) then
+			source = patchExplorerFileActions(source)
+		end
+
 		local fn, err = origLoadstring(source, chunkName)
 		if not fn or chunkName ~= "@UniversalSynSaveInstance" then
 			return fn, err
@@ -165,8 +252,12 @@ local function installRuStudioSaveOptimizer()
 			end
 			return function(args)
 				local opts = type(args) == "table" and table.clone(args) or {}
-				opts.Binary = false
-				opts.ReadMe = false
+				if opts.Binary == nil then
+					opts.Binary = false
+				end
+				if opts.ReadMe == nil then
+					opts.ReadMe = false
+				end
 				if opts.IgnoreDefaultProperties == nil then
 					opts.IgnoreDefaultProperties = true
 				end
@@ -176,17 +267,7 @@ local function installRuStudioSaveOptimizer()
 				if opts.NilInstances == nil then
 					opts.NilInstances = false
 				end
-				if opts.Object and opts.IsModel == nil then
-					opts.IsModel = true
-				end
-				if type(opts.FilePath) == "string" then
-					opts.FilePath = opts.FilePath:gsub("%.rbxm$", ".rbxmx"):gsub("%.rbxl$", ".rbxlx")
-				end
-				local res = ussi(opts)
-				if type(opts.FilePath) == "string" and #opts.FilePath > 0 then
-					task.defer(optimizeSavedXmlFile, opts.FilePath)
-				end
-				return res
+				return ussi(opts)
 			end
 		end
 	end
