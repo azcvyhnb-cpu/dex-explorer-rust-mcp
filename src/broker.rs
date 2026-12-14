@@ -115,7 +115,10 @@ pub struct Diagnostics {
     pub accepted_upgrades: u64,
     pub authenticated_connections: u64,
     pub http_requests: u64,
+    pub tunnel_requests: u64,
     pub registrations: u64,
+    pub rejected_host: u64,
+    pub last_event: String,
 }
 
 pub struct BrokerInner {
@@ -146,7 +149,10 @@ impl Broker {
                     accepted_upgrades: 0,
                     authenticated_connections: 0,
                     http_requests: 0,
+                    tunnel_requests: 0,
                     registrations: 0,
+                    rejected_host: 0,
+                    last_event: "ready".to_string(),
                 },
                 tool_catalog_json,
             })),
@@ -166,9 +172,29 @@ impl Broker {
             return Err("No free loopback port in 37429..37449".to_string());
         };
         self.inner.lock().unwrap().port = port;
+
+        let hb_broker = self.clone();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(15));
+            let writers: Vec<WsWriter> = {
+                let st = hb_broker.inner.lock().unwrap();
+                let now = now_ms();
+                st.sessions
+                    .values()
+                    .filter(|s| !s.revoked && s.expires_at > now)
+                    .filter_map(|s| s.writer.clone())
+                    .collect()
+            };
+            let ping_msg = format!("{{\"type\":\"ping\",\"time\":{}}}", now_ms());
+            for w in writers {
+                let _ = w.send_text(&ping_msg);
+            }
+        });
+
         let broker = self.clone();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                let _ = stream.set_nodelay(true);
                 let b = broker.clone();
                 thread::spawn(move || b.handle_tcp(stream));
             }
@@ -206,14 +232,19 @@ impl Broker {
             .map(|s| s.summary())
             .collect();
         let mut diag = Json::obj();
+        diag.insert("version", Json::Str("2.1.0".into()));
         diag.insert("port", Json::Num(st.port as f64));
         diag.insert("httpRequests", Json::Num(st.diag.http_requests as f64));
+        diag.insert("tunnelRequests", Json::Num(st.diag.tunnel_requests as f64));
         diag.insert("registrations", Json::Num(st.diag.registrations as f64));
         diag.insert("upgradeAttempts", Json::Num(st.diag.upgrade_attempts as f64));
+        diag.insert("acceptedUpgrades", Json::Num(st.diag.accepted_upgrades as f64));
         diag.insert(
             "authenticatedConnections",
             Json::Num(st.diag.authenticated_connections as f64),
         );
+        diag.insert("rejectedHost", Json::Num(st.diag.rejected_host as f64));
+        diag.insert("lastEvent", Json::Str(st.diag.last_event.clone()));
         let mut out = Json::obj();
         out.insert("sessions", Json::Arr(sessions));
         out.insert("diagnostics", diag);
@@ -450,6 +481,17 @@ impl Broker {
         }
     }
 
+    fn is_loopback_host(host: Option<&str>, port: u16) -> bool {
+        let Some(h) = host else {
+            return true;
+        };
+        let lower = h.trim().to_ascii_lowercase();
+        lower == format!("127.0.0.1:{}", port)
+            || lower == format!("localhost:{}", port)
+            || lower == "127.0.0.1"
+            || lower == "localhost"
+    }
+
     fn handle_tcp(&self, mut stream: TcpStream) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
         let mut buf = Vec::with_capacity(4096);
@@ -487,22 +529,27 @@ impl Broker {
         }
 
         let port = self.inner.lock().unwrap().port;
-        let expected_host = format!("127.0.0.1:{}", port);
-        if headers.get("host").map(|s| s.as_str()) != Some(expected_host.as_str())
-            || headers.contains_key("origin")
-        {
+        if !Self::is_loopback_host(headers.get("host").map(|s| s.as_str()), port) {
+            let mut st = self.inner.lock().unwrap();
+            st.diag.rejected_host += 1;
+            st.diag.last_event = format!("rejected_host:{:?}", headers.get("host"));
             send_http_json(
                 &mut stream,
                 403,
-                "{\"error\":{\"code\":\"forbidden_origin\",\"message\":\"Invalid Host or Origin\"}}",
+                "{\"error\":{\"code\":\"forbidden_host\",\"message\":\"Loopback host required\"}}",
             );
             return;
         }
 
         let is_upgrade = headers
             .get("upgrade")
-            .map(|v| v.eq_ignore_ascii_case("websocket"))
+            .map(|v| v.to_ascii_lowercase().contains("websocket"))
             .unwrap_or(false);
+
+        if is_upgrade && full_path.starts_with("/bridge/http-tunnel") {
+            self.handle_http_tunnel(stream, &headers);
+            return;
+        }
         if is_upgrade && full_path.starts_with("/bridge/ws") {
             self.handle_ws_upgrade(stream, &full_path, &headers);
             return;
@@ -530,43 +577,110 @@ impl Broker {
         }
         body.truncate(content_len);
 
-        self.inner.lock().unwrap().diag.http_requests += 1;
         let auth_bearer = headers
             .get("authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(|s| s.trim().to_string());
+        let body_str = String::from_utf8_lossy(&body);
+        let (status, resp_body) =
+            self.dispatch_bridge_http(&method, &full_path, auth_bearer.as_deref(), &body_str);
+        send_http_json(&mut stream, status, &resp_body);
+    }
 
+    fn handle_http_tunnel(&self, mut stream: TcpStream, headers: &HashMap<String, String>) {
+        let ws_key = headers
+            .get("sec-websocket-key")
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        if ws_key.is_empty() {
+            send_http_json(&mut stream, 400, "{\"error\":{\"code\":\"missing_ws_key\"}}");
+            return;
+        }
+        let accept = ws_accept_key(ws_key);
+        let handshake = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+            accept
+        );
+        if stream.write_all(handshake.as_bytes()).is_err() {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let Ok(write_clone) = stream.try_clone() else {
+            return;
+        };
+        let writer = WsWriter::new(write_clone);
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.diag.tunnel_requests += 1;
+            st.diag.last_event = "tunnel_open".to_string();
+        }
+        if let Ok(WsEvent::Text(raw)) = read_ws_message(&mut stream) {
+            let (status, resp_body) = match json::parse(&raw) {
+                Ok(req) => {
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+                    let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+                    let auth = req
+                        .get("authorization")
+                        .and_then(|v| v.as_str())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .map(|s| s.trim().to_string());
+                    let body = req.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                    self.dispatch_bridge_http(method, path, auth.as_deref(), body)
+                }
+                Err(_) => (
+                    400,
+                    "{\"error\":{\"code\":\"invalid_json\",\"message\":\"Malformed tunnel request\"}}"
+                        .to_string(),
+                ),
+            };
+            let mut out = Json::obj();
+            out.insert("status", Json::Num(status as f64));
+            out.insert("body", Json::Str(resp_body));
+            let _ = writer.send_text(&out.to_string());
+            let mut st = self.inner.lock().unwrap();
+            st.diag.last_event = format!("tunnel_done:{}", status);
+        }
+        thread::sleep(Duration::from_millis(20));
+        writer.send_close(1000, "done");
+    }
+
+    fn dispatch_bridge_http(
+        &self,
+        method: &str,
+        full_path: &str,
+        auth_bearer: Option<&str>,
+        body_str: &str,
+    ) -> (u16, String) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.diag.http_requests += 1;
+            st.diag.last_event = format!("{} {}", method, full_path);
+        }
         if full_path == "/health" && method == "GET" {
-            send_http_json(
-                &mut stream,
+            return (
                 200,
-                &format!(
-                    "{{\"service\":\"dex-plus-bridge\",\"protocol\":{},\"engine\":\"rust-arm64\"}}",
+                format!(
+                    "{{\"service\":\"dex-plus-bridge\",\"protocol\":{},\"version\":\"2.1.0\",\"engine\":\"rust-arm64\"}}",
                     PROTOCOL_VERSION
                 ),
             );
-            return;
         }
-
         if full_path == "/bridge/sessions" && method == "POST" {
             let Some(code) = auth_bearer else {
-                send_http_json(
-                    &mut stream,
+                return (
                     401,
-                    "{\"error\":{\"code\":\"invalid_pairing\",\"message\":\"Missing Bearer pairing code\"}}",
+                    "{\"error\":{\"code\":\"invalid_pairing\",\"message\":\"Missing Bearer pairing code\"}}"
+                        .to_string(),
                 );
-                return;
             };
-            let body_str = String::from_utf8_lossy(&body);
-            let parsed = match json::parse(&body_str) {
+            let parsed = match json::parse(body_str) {
                 Ok(v) => v,
                 Err(_) => {
-                    send_http_json(
-                        &mut stream,
+                    return (
                         400,
-                        "{\"error\":{\"code\":\"invalid_json\",\"message\":\"Malformed JSON\"}}",
+                        "{\"error\":{\"code\":\"invalid_json\",\"message\":\"Malformed JSON\"}}"
+                            .to_string(),
                     );
-                    return;
                 }
             };
             let grants_j = parsed.get("grants");
@@ -586,12 +700,12 @@ impl Broker {
                 .map(|exp| *exp > now)
                 .unwrap_or(false);
             if !valid {
-                send_http_json(
-                    &mut stream,
+                st.diag.last_event = "invalid_pairing".to_string();
+                return (
                     401,
-                    "{\"error\":{\"code\":\"invalid_pairing\",\"message\":\"Pairing code invalid or expired\"}}",
+                    "{\"error\":{\"code\":\"invalid_pairing\",\"message\":\"Pairing code invalid or expired\"}}"
+                        .to_string(),
                 );
-                return;
             }
             st.pairings.remove(&key_hash);
             let agent_token = gen_token("dxb_");
@@ -619,47 +733,42 @@ impl Broker {
                 },
             );
             st.diag.registrations += 1;
+            st.diag.last_event = "session_registered".to_string();
 
             let mut resp = Json::obj();
             resp.insert("sessionId", Json::Str(session_id));
             resp.insert("agentToken", Json::Str(agent_token));
             resp.insert("expiresAt", Json::Str(iso_utc(expires_at)));
-            send_http_json(&mut stream, 201, &resp.to_string());
-            return;
+            return (201, resp.to_string());
         }
-
         if full_path == "/bridge/ticket" && method == "POST" {
             let mut st = self.inner.lock().unwrap();
-            let Some(sid) = Self::auth_session_id(&st, auth_bearer.as_deref()) else {
-                send_http_json(
-                    &mut stream,
+            let Some(sid) = Self::auth_session_id(&st, auth_bearer) else {
+                return (
                     401,
-                    "{\"error\":{\"code\":\"unauthorized\",\"message\":\"Invalid agent token\"}}",
+                    "{\"error\":{\"code\":\"unauthorized\",\"message\":\"Invalid agent token\"}}"
+                        .to_string(),
                 );
-                return;
             };
             let now = now_ms();
             st.tickets.retain(|_, (s, exp)| *exp > now && s != &sid);
             let ticket = gen_token("dxwt_");
             let exp = now + TICKET_TTL_MS;
-            st.tickets
-                .insert(sha256_hex(ticket.as_bytes()), (sid, exp));
+            st.tickets.insert(sha256_hex(ticket.as_bytes()), (sid, exp));
+            st.diag.last_event = "ticket_issued".to_string();
             let mut resp = Json::obj();
             resp.insert("ticket", Json::Str(ticket));
             resp.insert("expiresAt", Json::Str(iso_utc(exp)));
-            send_http_json(&mut stream, 200, &resp.to_string());
-            return;
+            return (200, resp.to_string());
         }
-
-        if full_path == "/bridge/session" && matches!(method.as_str(), "GET" | "PATCH" | "DELETE") {
+        if full_path == "/bridge/session" && matches!(method, "GET" | "PATCH" | "DELETE") {
             let mut st = self.inner.lock().unwrap();
-            let Some(sid) = Self::auth_session_id(&st, auth_bearer.as_deref()) else {
-                send_http_json(
-                    &mut stream,
+            let Some(sid) = Self::auth_session_id(&st, auth_bearer) else {
+                return (
                     401,
-                    "{\"error\":{\"code\":\"unauthorized\",\"message\":\"Invalid agent token\"}}",
+                    "{\"error\":{\"code\":\"unauthorized\",\"message\":\"Invalid agent token\"}}"
+                        .to_string(),
                 );
-                return;
             };
             if method == "DELETE" {
                 if let Some(mut s) = st.sessions.remove(&sid) {
@@ -668,12 +777,10 @@ impl Broker {
                         w.send_close(1000, "Dex disconnected");
                     }
                 }
-                send_http_json(&mut stream, 200, "{\"revoked\":true}");
-                return;
+                return (200, "{\"revoked\":true}".to_string());
             }
             if method == "PATCH" {
-                let body_str = String::from_utf8_lossy(&body);
-                if let Ok(parsed) = json::parse(&body_str) {
+                if let Ok(parsed) = json::parse(body_str) {
                     if let Some(g) = parsed.get("grants") {
                         if let Some(s) = st.sessions.get_mut(&sid) {
                             s.grants.inspect =
@@ -695,15 +802,13 @@ impl Broker {
                 }
             }
             let summary = st.sessions.get(&sid).map(|s| s.summary()).unwrap_or(Json::Null);
-            send_http_json(&mut stream, 200, &summary.to_string());
-            return;
+            return (200, summary.to_string());
         }
-
-        send_http_json(
-            &mut stream,
+        (
             404,
-            "{\"error\":{\"code\":\"not_found\",\"message\":\"Unknown bridge endpoint\"}}",
-        );
+            "{\"error\":{\"code\":\"not_found\",\"message\":\"Unknown bridge endpoint\"}}"
+                .to_string(),
+        )
     }
 
     fn auth_session_id(st: &BrokerInner, bearer: Option<&str>) -> Option<String> {
@@ -744,9 +849,11 @@ impl Broker {
             match st.tickets.remove(&h) {
                 Some((sid, exp)) if exp > now => {
                     st.diag.accepted_upgrades += 1;
+                    st.diag.last_event = "ws_upgraded".to_string();
                     sid
                 }
                 _ => {
+                    st.diag.last_event = "ws_ticket_rejected".to_string();
                     send_http_json(&mut stream, 403, "{\"error\":{\"code\":\"upgrade_ticket_rejected\"}}");
                     return;
                 }
@@ -860,6 +967,7 @@ impl Broker {
                         let _ = writer.send_text(&ready.to_string());
                         Self::pump_locked(s);
                         st.diag.authenticated_connections += 1;
+                        st.diag.last_event = "ws_authenticated".to_string();
                         authed_sid = Some(found_sid);
                     } else {
                         let sid = authed_sid.as_ref().unwrap();
